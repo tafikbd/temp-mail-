@@ -1,2 +1,2 @@
-python-telegram-bot[webhooks]
-aiohttp
+python-telegram-bot>=22.0
+aiohttp>=3.9.0
