@@ -1,0 +1,258 @@
+<!DOCTYPE html>
+<html lang="bn" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
+  <meta name="theme-color" content="#0a0f1e" />
+  <title>Temp Mail Bot</title>
+
+  <!-- Telegram WebApp SDK -->
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+
+  <!-- Fonts (Bengali + Latin) -->
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Hind+Siliguri:wght@400;500;600;700&family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
+
+  <!-- Icons -->
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css" />
+
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <div class="bg-orb orb-1"></div>
+  <div class="bg-orb orb-2"></div>
+
+  <div id="app">
+    <!-- ================= HEADER ================= -->
+    <header class="header glass">
+      <div class="brand">
+        <div class="brand-logo"><i class="fa-solid fa-envelope-open-text"></i></div>
+        <div class="brand-text">
+          <h1>Temp Mail Bot <i class="fa-solid fa-circle-check verified" title="Verified"></i></h1>
+          <span class="brand-sub" data-i18n="tagline">সাময়িক ইমেইল • দ্রুত ও নিরাপদ</span>
+        </div>
+      </div>
+      <div class="header-actions">
+        <button class="icon-btn" id="themeToggle" aria-label="Toggle theme"><i class="fa-solid fa-moon"></i></button>
+        <div class="lang-switch" role="group" aria-label="Language">
+          <button class="lang-btn" data-lang="bn">বাংলা</button>
+          <button class="lang-btn" data-lang="en">English</button>
+        </div>
+      </div>
+    </header>
+
+    <main>
+      <!-- ================= VIEW: HOME ================= -->
+      <section class="view active" id="view-home">
+        <!-- Active email card -->
+        <div class="card email-card glass-strong">
+          <div class="card-glow"></div>
+          <div class="email-label">
+            <span class="pulse-dot"></span>
+            <span data-i18n="activeEmail">সক্রিয় ইমেইল</span>
+          </div>
+          <div class="email-address" id="emailAddress">—</div>
+          <div class="btn-row">
+            <button class="btn btn-primary" id="copyEmailBtn"><i class="fa-regular fa-copy"></i> <span data-i18n="copy">কপি</span> <small>(Copy)</small></button>
+            <button class="btn btn-ghost" id="qrBtn"><i class="fa-solid fa-qrcode"></i> QR</button>
+          </div>
+        </div>
+
+        <!-- Expiry banner -->
+        <div class="expiry-banner glass" id="expiryBanner">
+          <div class="expiry-left">
+            <div class="expiry-icon"><i class="fa-regular fa-clock"></i></div>
+            <div>
+              <div class="expiry-label" data-i18n="expiresIn">ইমেইল মেয়াদ শেষ হবে:</div>
+              <div class="expiry-time" id="countdown">59:59</div>
+            </div>
+          </div>
+          <button class="btn btn-accent btn-sm" id="extendBtn"><i class="fa-solid fa-plus"></i> <span data-i18n="extend">10 মিনিট</span></button>
+        </div>
+        <div class="progress"><div class="progress-bar" id="progressBar"></div></div>
+
+        <!-- Quick actions -->
+        <div class="grid-4">
+          <button class="qa-card glass" id="qaNew">
+            <div class="qa-icon g1"><i class="fa-solid fa-wand-magic-sparkles"></i></div>
+            <div class="qa-title" data-i18n="qaNew">নতুন ইমেইল</div>
+            <div class="qa-sub" data-i18n="qaNewSub">নতুন ঠিকানা তৈরি</div>
+          </button>
+          <button class="qa-card glass" id="qaInbox">
+            <div class="qa-icon g2"><i class="fa-solid fa-inbox"></i><span class="qa-badge" id="qaInboxBadge">0</span></div>
+            <div class="qa-title" data-i18n="qaInbox">ইনবক্স</div>
+            <div class="qa-sub" data-i18n="qaInboxSub">মেসেজ ও OTP দেখুন</div>
+          </button>
+          <button class="qa-card glass" id="qaDomain">
+            <div class="qa-icon g3"><i class="fa-solid fa-globe"></i></div>
+            <div class="qa-title" data-i18n="qaDomain">ডোমেইন পরিবর্তন</div>
+            <div class="qa-sub" data-i18n="qaDomainSub">নতুন ডোমেইন বাছুন</div>
+          </button>
+          <button class="qa-card glass" id="qaSettings">
+            <div class="qa-icon g4"><i class="fa-solid fa-gear"></i></div>
+            <div class="qa-title" data-i18n="qaSettings">সেটিংস</div>
+            <div class="qa-sub" data-i18n="qaSettingsSub">প্রোফাইল ও নিরাপত্তা</div>
+          </button>
+        </div>
+
+        <!-- Tip -->
+        <div class="tip glass">
+          <i class="fa-solid fa-lightbulb"></i>
+          <p><strong data-i18n="tipLabel">টিপস:</strong> <span data-i18n="tipText">ইমেইল কপি করে যেকোনো সাইটে ব্যবহার করুন, OTP এখানে আসবে</span></p>
+        </div>
+      </section>
+
+      <!-- ================= VIEW: DOMAINS ================= -->
+      <section class="view" id="view-domains">
+        <div class="section-head">
+          <h2 data-i18n="domainTitle">ডোমেইন নির্বাচন</h2>
+          <span class="muted" data-i18n="domainSub">আপনার পছন্দের ডোমেইন বাছুন</span>
+        </div>
+        <div class="domain-list" id="domainList"></div>
+
+        <div class="section-head mt">
+          <h2 data-i18n="myInboxes">আমার ইনবক্স</h2>
+          <span class="chip" id="inboxesCount">3</span>
+        </div>
+        <div class="my-inboxes" id="myInboxes"></div>
+
+        <div class="action-bar glass">
+          <button class="ab-btn" id="abCustom"><i class="fa-solid fa-pen-to-square"></i><span data-i18n="customName">কাস্টম নাম</span></button>
+          <button class="ab-btn" id="abExtend"><i class="fa-solid fa-hourglass-half"></i><span data-i18n="extendTime">সময় বাড়ান +10 মিনিট</span></button>
+          <button class="ab-btn" id="abAutoDelete"><i class="fa-solid fa-broom"></i><span data-i18n="autoDelete">অটো ডিলিট</span><em class="ab-state" id="abAutoDeleteState">ON</em></button>
+          <button class="ab-btn" id="abLang"><i class="fa-solid fa-language"></i><span data-i18n="langLabel">ভাষা: বাংলা/English</span></button>
+          <button class="ab-btn danger" id="abDelete"><i class="fa-solid fa-user-slash"></i><span data-i18n="deleteAccount">অ্যাকাউন্ট মুছুন</span></button>
+        </div>
+      </section>
+
+      <!-- ================= VIEW: INBOX ================= -->
+      <section class="view" id="view-inbox">
+        <div class="tabs glass">
+          <button class="tab active" data-goto="inbox"><span data-i18n="inboxTab">ইনবক্স</span> <span class="tab-count" id="tabCount">0</span></button>
+          <button class="tab" data-goto="settings"><span data-i18n="settingsTab">সেটিংস</span></button>
+        </div>
+
+        <div class="status-strip glass">
+          <div class="status-left">
+            <span class="pulse-dot"></span>
+            <div class="status-text">
+              <span class="muted" data-i18n="statusActive">সক্রিয়:</span>
+              <strong id="stripEmail">—</strong>
+            </div>
+          </div>
+          <label class="switch-wrap">
+            <span class="switch-label"><span data-i18n="autoRefresh">অটো রিফ্রেশ</span>: <b id="autoRefreshState" data-i18n="on">চালু</b></span>
+            <span class="switch"><input type="checkbox" id="autoRefreshToggle" checked /><span class="slider"></span></span>
+          </label>
+        </div>
+
+        <div class="msg-list" id="msgList"></div>
+
+        <div class="auto-note glass">
+          <div class="an-text">
+            <i class="fa-solid fa-rotate"></i>
+            <span data-i18n="autoNote">নতুন বার্তা ১০ সেকেন্ডে স্বয়ংক্রিয় আপডেট হবে</span>
+          </div>
+          <label class="switch">
+            <input type="checkbox" id="autoRefreshToggle2" checked />
+            <span class="slider"></span>
+          </label>
+        </div>
+
+        <div class="inbox-actions">
+          <button class="btn btn-ghost" id="refreshBtn"><i class="fa-solid fa-arrows-rotate"></i> <span data-i18n="refresh">ইনবক্স রিফ্রেশ</span></button>
+          <button class="btn btn-danger-soft" id="deleteAllBtn"><i class="fa-regular fa-trash-can"></i> <span data-i18n="deleteAll">সব মুছুন</span></button>
+          <button class="btn btn-ghost" id="forwardBtn"><i class="fa-solid fa-share"></i> <span data-i18n="forward">ফরওয়ার্ড</span></button>
+        </div>
+      </section>
+
+      <!-- ================= VIEW: SETTINGS ================= -->
+      <section class="view" id="view-settings">
+        <div class="tabs glass">
+          <button class="tab" data-goto="inbox"><span data-i18n="inboxTab">ইনবক্স</span> <span class="tab-count" id="tabCount2">0</span></button>
+          <button class="tab active" data-goto="settings"><span data-i18n="settingsTab">সেটিংস</span></button>
+        </div>
+
+        <div class="card glass settings-card">
+          <label class="field-label" for="usernameInput" data-i18n="usernameLabel">কাস্টম ইউজারনেম</label>
+          <div class="input-row">
+            <div class="input-wrap">
+              <i class="fa-solid fa-at"></i>
+              <input type="text" id="usernameInput" maxlength="24" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="yourname" />
+            </div>
+            <button class="btn btn-primary" id="saveUsernameBtn"><i class="fa-solid fa-floppy-disk"></i> <span data-i18n="save">সংরক্ষণ</span></button>
+          </div>
+          <p class="hint" data-i18n="usernameHint">শুধু ইংরেজি অক্ষর, সংখ্যা, ডট (.) ও আন্ডারস্কোর (_) ব্যবহার করুন।</p>
+        </div>
+
+        <div class="card glass settings-card">
+          <div class="setting-row">
+            <div class="s-icon"><i class="fa-solid fa-broom"></i></div>
+            <div class="s-text"><strong data-i18n="autoDelete">অটো ডিলিট</strong><span data-i18n="autoDeleteDesc">মেয়াদ শেষে ইমেইল ও বার্তা মুছে যাবে</span></div>
+            <label class="switch"><input type="checkbox" id="autoDeleteToggle" checked /><span class="slider"></span></label>
+          </div>
+          <div class="setting-row">
+            <div class="s-icon"><i class="fa-solid fa-bell"></i></div>
+            <div class="s-text"><strong data-i18n="soundNotif">সাউন্ড / নোটিফিকেশন</strong><span data-i18n="soundNotifDesc">নতুন বার্তা এলে জানান</span></div>
+            <label class="switch"><input type="checkbox" id="soundToggle" checked /><span class="slider"></span></label>
+          </div>
+          <div class="setting-row">
+            <div class="s-icon"><i class="fa-solid fa-circle-half-stroke"></i></div>
+            <div class="s-text"><strong data-i18n="darkMode">ডার্ক মোড</strong><span data-i18n="darkModeDesc">ডার্ক / লাইট থিম পরিবর্তন</span></div>
+            <label class="switch"><input type="checkbox" id="darkToggle" checked /><span class="slider"></span></label>
+          </div>
+        </div>
+
+        <button class="btn btn-danger btn-block" id="deleteAccountBtn"><i class="fa-solid fa-user-slash"></i> <span data-i18n="deleteAccount">অ্যাকাউন্ট মুছুন</span></button>
+        <p class="footer-note">Temp Mail Bot v1.0</p>
+      </section>
+    </main>
+
+    <!-- ================= BOTTOM NAV ================= -->
+    <nav class="bottom-nav glass-strong">
+      <button class="nav-btn active" data-view="home"><i class="fa-solid fa-house"></i><span data-i18n="navHome">হোম</span></button>
+      <button class="nav-btn" data-view="domains"><i class="fa-solid fa-globe"></i><span data-i18n="navDomains">ডোমেইন</span></button>
+      <button class="nav-btn" data-view="inbox"><i class="fa-solid fa-inbox"></i><span data-i18n="navInbox">ইনবক্স</span><b class="nav-badge" id="navBadge">0</b></button>
+      <button class="nav-btn" data-view="settings"><i class="fa-solid fa-gear"></i><span data-i18n="navSettings">সেটিংস</span></button>
+    </nav>
+  </div>
+
+  <!-- ================= QR MODAL ================= -->
+  <div class="modal" id="qrModal" aria-hidden="true">
+    <div class="modal-backdrop" data-close></div>
+    <div class="modal-sheet glass-strong">
+      <div class="sheet-handle"></div>
+      <h3 data-i18n="qrTitle">ইমেইল QR কোড</h3>
+      <div class="qr-box"><div id="qrcode"></div></div>
+      <div class="qr-email" id="qrEmail">—</div>
+      <div class="btn-row">
+        <button class="btn btn-primary" id="qrCopyBtn"><i class="fa-regular fa-copy"></i> <span data-i18n="copy">কপি</span></button>
+        <button class="btn btn-ghost" data-close><i class="fa-solid fa-xmark"></i> <span data-i18n="close">বন্ধ করুন</span></button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ================= CONFIRM MODAL ================= -->
+  <div class="modal" id="confirmModal" aria-hidden="true">
+    <div class="modal-backdrop" data-close></div>
+    <div class="modal-sheet glass-strong">
+      <div class="sheet-handle"></div>
+      <div class="confirm-icon"><i class="fa-solid fa-triangle-exclamation"></i></div>
+      <h3 id="confirmTitle">—</h3>
+      <p class="confirm-text" id="confirmText">—</p>
+      <div class="btn-row">
+        <button class="btn btn-ghost" data-close><span data-i18n="cancel">বাতিল</span></button>
+        <button class="btn btn-danger" id="confirmOk"><span data-i18n="confirm">নিশ্চিত করুন</span></button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast -->
+  <div class="toast" id="toast" role="status" aria-live="polite"><i class="fa-solid fa-circle-check"></i><span id="toastText"></span></div>
+
+  <!-- QR library -->
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
