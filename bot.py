@@ -17,7 +17,7 @@ from telegram.ext import (
 # ============================================================
 #  কনফিগারেশন
 # ============================================================
-BOT_TOKEN = os.getenv("BOT_TOKEN", "YOUR_BOT_TOKEN_HERE")
+BOT_TOKEN = os.getenv("BOT_TOKEN", "9202468493:AAHsPN6FtcsmTRGHE7aS1SCSWICZguVb07I")
 MAILTM_BASE = "https://api.mail.tm"
 DB_PATH = "tempmail_bot.db"
 
