@@ -1,7 +1,7 @@
 /* =========================================================
    Temp Mail Bot — Telegram Mini App
-   Vanilla JS. Works standalone with mock data; set API_BASE_URL
-   to your backend to go live.
+   Vanilla JS. Works standalone with mock data when API_BASE_URL
+   is not configured; with a real backend it never shows fake data.
    ========================================================= */
 "use strict";
 
@@ -9,10 +9,12 @@
    CONFIG
 --------------------------------------------------------- */
 const API_BASE_URL = "https://temp-mail-xgqk.onrender.com";
-const API_TIMEOUT_MS = 4000;
+const API_TIMEOUT_MS = 60000; // Render free tier can take 30-50s to wake up
 const AUTO_REFRESH_MS = 10000;
 const DEFAULT_LIFETIME_SEC = 59 * 60 + 59; // 59:59
 const EXTEND_SEC = 10 * 60;
+const SERVER_TOAST_GAP_MS = 20000; // don't spam the "server waking" toast
+const EXPIRE_RETRY_GAP_MS = 15000; // wait between auto-regeneration attempts
 
 const DOMAINS = [
   { name: "guerrillamailblock.com", tag: "rec" },
@@ -68,6 +70,9 @@ const I18N = {
     t_newMsg: "নতুন বার্তা এসেছে", t_accDeleted: "অ্যাকাউন্ট মুছে ফেলা হয়েছে", t_invalid: "অবৈধ ইউজারনেম (৩–২৪ অক্ষর)",
     t_refreshed: "ইনবক্স আপডেট হয়েছে", t_expired: "ইমেইলের মেয়াদ শেষ — নতুন ইমেইল তৈরি হয়েছে", t_empty: "কোনো বার্তা নেই",
     t_switched: "ইনবক্স পরিবর্তন হয়েছে", t_offline: "অফলাইন মোড: ডেমো ডেটা ব্যবহার হচ্ছে",
+    t_serverWake: "সার্ভার জাগছে বা সমস্যা হচ্ছে, একটু পরে রিফ্রেশ করুন",
+    t_newFail: "নতুন ইমেইল তৈরি করা যায়নি, আবার চেষ্টা করুন",
+    loadingInbox: "লোড হচ্ছে… সার্ভার জাগতে ৩০–৫০ সেকেন্ড লাগতে পারে",
     c_allTitle: "সব বার্তা মুছবেন?", c_allText: "এই ইনবক্সের সব বার্তা স্থায়ীভাবে মুছে যাবে।",
     c_accTitle: "অ্যাকাউন্ট মুছবেন?", c_accText: "আপনার সব ইমেইল ও বার্তা স্থায়ীভাবে মুছে যাবে। এটি ফেরানো যাবে না।",
     del: "মুছুন", fwdText: "আমার অস্থায়ী ইমেইল",
@@ -106,6 +111,9 @@ const I18N = {
     t_newMsg: "New message received", t_accDeleted: "Account deleted", t_invalid: "Invalid username (3–24 chars)",
     t_refreshed: "Inbox updated", t_expired: "Email expired — a new one was generated", t_empty: "No messages",
     t_switched: "Inbox switched", t_offline: "Offline mode: using demo data",
+    t_serverWake: "Server waking up, please refresh",
+    t_newFail: "Couldn't create a new email, please try again",
+    loadingInbox: "Loading… the server may take 30–50 seconds to wake up",
     c_allTitle: "Delete all messages?", c_allText: "Every message in this inbox will be permanently removed.",
     c_accTitle: "Delete account?", c_accText: "All your emails and messages will be permanently deleted. This cannot be undone.",
     del: "Delete", fwdText: "My temporary email",
@@ -125,11 +133,7 @@ const state = {
   domain: DOMAINS[0].name,
   expiresAt: now() + DEFAULT_LIFETIME_SEC * 1000,
   totalMs: DEFAULT_LIFETIME_SEC * 1000,
-  inboxes: [
-    { id: "ib1", email: "tempuser88@tempmailsecure.net", expiresAt: now() + (9 * 60 + 42) * 1000, color: "green" },
-    { id: "ib2", email: "bd.shopper@disposemail.xyz", expiresAt: now() + (23 * 60 + 15) * 1000, color: "blue" },
-    { id: "ib3", email: "otp.test77@maildrop.io.bd", expiresAt: now() + (1 * 60 + 5) * 1000, color: "orange" },
-  ],
+  inboxes: [], // empty by default (no fake demo inboxes)
   messages: [],
   selectedId: null,
   autoRefresh: true,
@@ -137,6 +141,7 @@ const state = {
   sound: true,
   view: "home",
   refreshing: false,
+  inboxLoading: false, // true while the inbox request is in flight
   mockTick: 0,
 };
 
@@ -233,7 +238,7 @@ function openModal(id) { const m = $("#" + id); m.classList.add("open"); m.setAt
 function closeModal(id) { const m = $("#" + id); m.classList.remove("open"); m.setAttribute("aria-hidden", "true"); }
 
 /* ---------------------------------------------------------
-   API LAYER  (real backend first, mock fallback)
+   API LAYER  (real backend first; mock fallback ONLY if no backend configured)
    Expected endpoints (adapt to your backend):
      GET    /api/email/new?domain=&username=  -> { email, expires_in }
      GET    /api/inbox?email=                 -> { messages: [...] }
@@ -247,6 +252,7 @@ function closeModal(id) { const m = $("#" + id); m.classList.remove("open"); m.s
 --------------------------------------------------------- */
 const API_CONFIGURED = !/your-backend/i.test(API_BASE_URL);
 let offlineNotified = false;
+let lastServerToast = 0;
 
 async function api(path, options = {}) {
   if (!API_CONFIGURED) throw new Error("API not configured");
@@ -269,14 +275,23 @@ async function api(path, options = {}) {
   }
 }
 
+/* Called when a real API request fails.
+   - Real backend configured: tell the user the server is waking / having trouble (throttled).
+   - No backend configured: one-time notice that demo data is in use. */
 function noteOffline() {
-  if (API_CONFIGURED && !offlineNotified) {
+  if (API_CONFIGURED) {
+    const t0 = now();
+    if (t0 - lastServerToast > SERVER_TOAST_GAP_MS) {
+      lastServerToast = t0;
+      toast(t("t_serverWake"), "info");
+    }
+  } else if (!offlineNotified) {
     offlineNotified = true;
     toast(t("t_offline"), "info");
   }
 }
 
-/* ---------- Mock data ---------- */
+/* ---------- Mock data (used ONLY when API is not configured) ---------- */
 const MOCK_POOL = [
   { sender: "Telegram", icon: "fa-brands fa-telegram", color: "#2aabee", subject: "আপনার Telegram লগইন কোড", body: "আপনার Telegram লগইন কোড: {otp}\nএই কোড কাউকে শেয়ার করবেন না।", valid: 5 },
   { sender: "Facebook", icon: "fa-brands fa-facebook-f", color: "#1877f2", subject: "Facebook নিশ্চিতকরণ কোড", body: "আপনার Facebook নিশ্চিতকরণ কোড {otp}। অ্যাকাউন্ট নিরাপদ রাখতে কোডটি গোপন রাখুন।", valid: 10 },
@@ -317,28 +332,49 @@ function normalizeMessage(m) {
 }
 
 /* ---------- API functions ---------- */
+
+/* Returns { username, domain, expiresInSec } on success.
+   Returns null if the real API fails (never fakes a success when API_CONFIGURED). */
 async function generateNewEmail(opts = {}) {
   const username = opts.username || ("user" + Math.random().toString(36).slice(2, 8) + Math.floor(Math.random() * 90 + 10));
   const domain = opts.domain || state.domain;
   try {
     const data = await api(`/api/email/new?domain=${encodeURIComponent(domain)}&username=${encodeURIComponent(username)}`);
-    const [local, dom] = String(data.email).split("@");
-    return { username: local, domain: dom || domain, expiresInSec: data.expires_in || DEFAULT_LIFETIME_SEC };
+    const email = data && typeof data.email === "string" ? data.email.trim() : "";
+    const at = email.lastIndexOf("@");
+    if (at < 1 || at === email.length - 1) throw new Error("Invalid email in response");
+    return {
+      username: email.slice(0, at).toLowerCase(),
+      domain: email.slice(at + 1).toLowerCase() || domain,
+      expiresInSec: Number(data.expires_in) > 0 ? Number(data.expires_in) : DEFAULT_LIFETIME_SEC,
+    };
   } catch (e) {
+    if (API_CONFIGURED) return null; // real backend failed: do NOT fake a new address
     noteOffline();
     await sleep(350);
     return { username: username.toLowerCase(), domain, expiresInSec: DEFAULT_LIFETIME_SEC };
   }
 }
 
+/* Tracks whether the most recent fetchInbox() reached the real server. */
+let lastInboxOk = true;
+
 async function fetchInbox() {
   try {
     const data = await api(`/api/inbox?email=${encodeURIComponent(fullEmail())}`);
+    lastInboxOk = true;
     return (data.messages || []).map(normalizeMessage);
   } catch (e) {
+    if (API_CONFIGURED) {
+      // Real backend failed: no fake/mock messages, just an empty list + notice
+      lastInboxOk = false;
+      noteOffline();
+      return [];
+    }
+    lastInboxOk = true;
     noteOffline();
     await sleep(400);
-    // Mock: first load seeds data, later refreshes occasionally deliver a new OTP
+    // Mock mode only: first load seeds data, later refreshes occasionally deliver a new OTP
     if (state.mockTick === 0 && state.messages.length === 0) {
       state.mockTick++;
       return seedMessages();
@@ -509,7 +545,12 @@ function renderMessages() {
   const box = $("#msgList");
   renderCounts();
   if (!state.messages.length) {
-    box.innerHTML = `<div class="empty-box glass"><i class="fa-regular fa-envelope-open"></i>${esc(t("emptyInbox"))}</div>`;
+    if (state.inboxLoading) {
+      // Loading state: spinner + wake-up hint, never any fake OTP
+      box.innerHTML = `<div class="empty-box glass"><i class="fa-solid fa-spinner spin"></i>${esc(t("loadingInbox"))}</div>`;
+    } else {
+      box.innerHTML = `<div class="empty-box glass"><i class="fa-regular fa-envelope-open"></i>${esc(t("emptyInbox"))}</div>`;
+    }
     return;
   }
   box.innerHTML = state.messages.map((m) => {
@@ -611,24 +652,38 @@ function showView(name) {
 /* ---------------------------------------------------------
    ACTIONS
 --------------------------------------------------------- */
+
+/* Returns true on success. On failure (real API down) it shows an error toast
+   and leaves the current email, messages and timer untouched. */
 async function actionNewEmail(opts = {}) {
   const btn = $("#qaNew");
+  const icon = btn ? btn.querySelector("i") : null;
   btn.disabled = true;
-  const data = await generateNewEmail(opts);
-  state.username = data.username;
-  state.domain = data.domain;
-  state.totalMs = data.expiresInSec * 1000;
-  state.expiresAt = now() + state.totalMs;
-  state.messages = [];
-  state.selectedId = null;
-  state.mockTick = 1; // new address starts with an empty inbox in mock mode
-  persistEmail();
-  renderEmail();
-  renderMessages();
-  renderDomains();
-  tick();
-  btn.disabled = false;
-  toast(t("t_new"));
+  if (icon) icon.classList.add("spin");
+  try {
+    const data = await generateNewEmail(opts);
+    if (!data) {
+      toast(t("t_newFail"), "error");
+      return false;
+    }
+    state.username = data.username;
+    state.domain = data.domain;
+    state.totalMs = data.expiresInSec * 1000;
+    state.expiresAt = now() + state.totalMs;
+    state.messages = [];
+    state.selectedId = null;
+    state.mockTick = 1; // new address starts with an empty inbox in mock mode
+    persistEmail();
+    renderEmail();
+    renderMessages();
+    renderDomains();
+    tick();
+    toast(t("t_new"));
+    return true;
+  } finally {
+    btn.disabled = false;
+    if (icon) icon.classList.remove("spin");
+  }
 }
 
 async function actionExtend() {
@@ -668,17 +723,27 @@ function actionSwitchInbox(id) {
 async function refreshInbox(silent = false) {
   if (state.refreshing) return;
   state.refreshing = true;
+  state.inboxLoading = true;
+  // Show the loading state right away when there is nothing else to show
+  if (!state.messages.length) renderMessages();
   const icons = [$("#refreshBtn i"), $(".auto-note .an-text i")];
   icons.forEach((i) => i && i.classList.add("spin"));
   try {
     const before = new Set(state.messages.map((m) => m.id));
     const list = await fetchInbox();
+
+    if (!lastInboxOk) {
+      // Server unreachable / waking up: keep whatever we already have, show no fake data
+      return;
+    }
+
     const added = list.filter((m) => !before.has(m.id));
     state.messages = list;
     if (!state.selectedId || !list.find((m) => m.id === state.selectedId)) {
       const firstOtp = list.find((m) => m.otp);
       state.selectedId = firstOtp ? firstOtp.id : (list[0] ? list[0].id : null);
     }
+    state.inboxLoading = false;
     renderMessages();
     if (added.length && before.size && state.sound) {
       toast(t("t_newMsg"), "info");
@@ -687,6 +752,8 @@ async function refreshInbox(silent = false) {
     }
   } finally {
     state.refreshing = false;
+    state.inboxLoading = false;
+    renderMessages(); // clears the loading state (also covers the failure path)
     setTimeout(() => icons.forEach((i) => i && i.classList.remove("spin")), 700);
   }
 }
@@ -698,7 +765,7 @@ async function selectMessage(id) {
     const updated = await readMessage(id);
     if (updated) {
       const i = state.messages.findIndex((x) => x.id === id);
-      state.messages[i] = { ...state.messages[i], ...updated, unread: false };
+      if (i >= 0) state.messages[i] = { ...state.messages[i], ...updated, unread: false };
     }
   }
   renderMessages();
@@ -741,8 +808,8 @@ function actionDeleteAccount() {
     state.inboxes = [];
     state.messages = [];
     state.selectedId = null;
-    await actionNewEmail();
-    toast(t("t_accDeleted"));
+    const ok = await actionNewEmail();
+    if (ok) toast(t("t_accDeleted"));
     showView("home");
   });
 }
@@ -813,12 +880,21 @@ function tick() {
 }
 
 let expiring = false;
+let nextExpireAttempt = 0;
 async function onExpired() {
-  if (expiring) return;
+  if (expiring || now() < nextExpireAttempt) return;
   expiring = true;
-  await actionNewEmail({ domain: state.domain });
-  toast(t("t_expired"), "info");
-  expiring = false;
+  try {
+    const ok = await actionNewEmail({ domain: state.domain });
+    if (ok) {
+      toast(t("t_expired"), "info");
+    } else {
+      // Backend unavailable: back off instead of retrying every second
+      nextExpireAttempt = now() + EXPIRE_RETRY_GAP_MS;
+    }
+  } finally {
+    expiring = false;
+  }
 }
 
 let refreshTimer;
@@ -974,7 +1050,7 @@ async function init() {
   setInterval(tick, 1000);
   startAutoRefresh();
 
-  // Initial inbox load (seeds mock data so the UI is testable immediately)
+  // Initial inbox load (shows a loading state while the backend wakes up)
   await refreshInbox(true);
 }
 
