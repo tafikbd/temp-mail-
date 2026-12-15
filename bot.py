@@ -5,6 +5,7 @@ import secrets
 import string
 
 import aiohttp
+from aiohttp import web
 import aiosqlite
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import (
@@ -17,13 +18,25 @@ from telegram.ext import (
 # ============================================================
 #  কনফিগারেশন
 # ============================================================
-BOT_TOKEN = os.getenv("BOT_TOKEN", "9202468493:AAHsPN6FtcsmTRGHE7aS1SCSWICZguVb07I")
-MAILTM_BASE = "https://api.mail.tm"
+BOT_TOKEN = os.getenv("BOT_TOKEN", "YOUR_BOT_TOKEN_HERE")
 DB_PATH = "tempmail_bot.db"
+
+# mail.gw আগে চেষ্টা করবে, 403/সমস্যা হলে mail.tm ব্যবহার করবে
+API_BASES = ["https://api.mail.gw", "https://api.mail.tm"]
+
+HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/124.0.0.0 Safari/537.36"
+    ),
+    "Accept": "application/json",
+    "Content-Type": "application/json",
+}
 
 
 # ============================================================
-#  ডাটাবেজ হেল্পার (প্রতি ইউজারের অ্যাকাউন্ট সেভ রাখে)
+#  ডাটাবেজ হেল্পার
 # ============================================================
 async def init_db():
     async with aiosqlite.connect(DB_PATH) as db:
@@ -31,6 +44,7 @@ async def init_db():
             """
             CREATE TABLE IF NOT EXISTS users (
                 user_id INTEGER PRIMARY KEY,
+                base_url TEXT NOT NULL,
                 address TEXT NOT NULL,
                 password TEXT NOT NULL,
                 token TEXT NOT NULL,
@@ -44,25 +58,28 @@ async def init_db():
 async def get_user(user_id: int):
     async with aiosqlite.connect(DB_PATH) as db:
         async with db.execute(
-            "SELECT address, password, token, account_id FROM users WHERE user_id = ?",
+            "SELECT base_url, address, password, token, account_id FROM users WHERE user_id = ?",
             (user_id,),
         ) as cur:
             return await cur.fetchone()
 
 
-async def save_user(user_id: int, address: str, password: str, token: str, account_id: str):
+async def save_user(
+    user_id: int, base_url: str, address: str, password: str, token: str, account_id: str
+):
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute(
             """
-            INSERT INTO users (user_id, address, password, token, account_id)
-            VALUES (?, ?, ?, ?, ?)
+            INSERT INTO users (user_id, base_url, address, password, token, account_id)
+            VALUES (?, ?, ?, ?, ?, ?)
             ON CONFLICT(user_id) DO UPDATE SET
+                base_url = excluded.base_url,
                 address = excluded.address,
                 password = excluded.password,
                 token = excluded.token,
                 account_id = excluded.account_id
             """,
-            (user_id, address, password, token, account_id),
+            (user_id, base_url, address, password, token, account_id),
         )
         await db.commit()
 
@@ -74,60 +91,109 @@ async def remove_user(user_id: int):
 
 
 # ============================================================
-#  Mail.tm API কল
+#  Temp Mail API কল (mail.gw + mail.tm ফলব্যাক)
 # ============================================================
-async def fetch_domains(session: aiohttp.ClientSession):
-    async with session.get(f"{MAILTM_BASE}/domains") as resp:
-        resp.raise_for_status()
-        data = await resp.json()
-        domains = data.get("hydra:member", data.get("data", []))
-        return [d["domain"] for d in domains if d.get("isActive", True)]
+async def request_with_retry(session: aiohttp.ClientSession, method: str, url: str, **kwargs):
+    headers = {**HEADERS, **kwargs.pop("headers", {})}
+    for attempt in range(3):
+        async with session.request(method, url, headers=headers, **kwargs) as resp:
+            if resp.status == 429:
+                await asyncio.sleep(1.5 * (attempt + 1))
+                continue
+            return resp
+    return resp
 
 
-async def create_account(session: aiohttp.ClientSession, address: str, password: str):
-    payload = {"address": address, "password": password}
-    async with session.post(f"{MAILTM_BASE}/accounts", json=payload) as resp:
-        if resp.status == 422:
-            text = await resp.text()
-            raise RuntimeError(f"অ্যাকাউন্ট তৈরি ব্যর্থ: {text}")
-        resp.raise_for_status()
-        return await resp.json()
+async def get_working_domains(session: aiohttp.ClientSession):
+    last_error = None
+    for base in API_BASES:
+        try:
+            resp = await request_with_retry(session, "GET", f"{base}/domains")
+            if resp.status == 200:
+                data = await resp.json()
+                domains = data.get("hydra:member", data.get("data", []))
+                active = [d["domain"] for d in domains if d.get("isActive", True)]
+                if active:
+                    return base, active
+            else:
+                last_error = f"{base} -> HTTP {resp.status}"
+        except Exception as e:
+            last_error = f"{base} -> {e}"
+    raise RuntimeError(f"কোনো সক্রিয় ডোমেইন পাওয়া যায়নি ({last_error})")
 
 
-async def get_token(session: aiohttp.ClientSession, address: str, password: str):
-    payload = {"address": address, "password": password}
-    async with session.post(f"{MAILTM_BASE}/token", json=payload) as resp:
-        resp.raise_for_status()
-        return await resp.json()
+async def create_account(session: aiohttp.ClientSession, base: str, address: str, password: str):
+    resp = await request_with_retry(
+        session,
+        "POST",
+        f"{base}/accounts",
+        json={"address": address, "password": password},
+    )
+    if resp.status not in (200, 201):
+        text = await resp.text()
+        raise RuntimeError(f"অ্যাকাউন্ট তৈরি ব্যর্থ ({resp.status}): {text[:200]}")
+    return await resp.json()
 
 
-async def get_messages(session: aiohttp.ClientSession, token: str):
-    headers = {"Authorization": f"Bearer {token}"}
-    async with session.get(f"{MAILTM_BASE}/messages", headers=headers) as resp:
-        resp.raise_for_status()
-        data = await resp.json()
-        return data.get("hydra:member", data.get("data", []))
+async def get_token(session: aiohttp.ClientSession, base: str, address: str, password: str):
+    resp = await request_with_retry(
+        session,
+        "POST",
+        f"{base}/token",
+        json={"address": address, "password": password},
+    )
+    if resp.status != 200:
+        text = await resp.text()
+        raise RuntimeError(f"টোকেন পাওয়া ব্যর্থ ({resp.status}): {text[:200]}")
+    return await resp.json()
 
 
-async def get_message(session: aiohttp.ClientSession, token: str, message_id: str):
-    headers = {"Authorization": f"Bearer {token}"}
-    async with session.get(f"{MAILTM_BASE}/messages/{message_id}", headers=headers) as resp:
-        resp.raise_for_status()
-        return await resp.json()
+async def get_messages(session: aiohttp.ClientSession, base: str, token: str):
+    resp = await request_with_retry(
+        session,
+        "GET",
+        f"{base}/messages",
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    if resp.status != 200:
+        text = await resp.text()
+        raise RuntimeError(f"ইনবক্স লোড ব্যর্থ ({resp.status}): {text[:200]}")
+    data = await resp.json()
+    return data.get("hydra:member", data.get("data", []))
 
 
-async def delete_message(session: aiohttp.ClientSession, token: str, message_id: str):
-    headers = {"Authorization": f"Bearer {token}"}
-    async with session.delete(f"{MAILTM_BASE}/messages/{message_id}", headers=headers) as resp:
-        if resp.status not in (200, 204):
-            resp.raise_for_status()
+async def get_message(session: aiohttp.ClientSession, base: str, token: str, message_id: str):
+    resp = await request_with_retry(
+        session,
+        "GET",
+        f"{base}/messages/{message_id}",
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    if resp.status != 200:
+        raise RuntimeError(f"মেসেজ লোড ব্যর্থ ({resp.status})")
+    return await resp.json()
 
 
-async def delete_account(session: aiohttp.ClientSession, token: str, account_id: str):
-    headers = {"Authorization": f"Bearer {token}"}
-    async with session.delete(f"{MAILTM_BASE}/accounts/{account_id}", headers=headers) as resp:
-        if resp.status not in (200, 204):
-            resp.raise_for_status()
+async def delete_message(session: aiohttp.ClientSession, base: str, token: str, message_id: str):
+    resp = await request_with_retry(
+        session,
+        "DELETE",
+        f"{base}/messages/{message_id}",
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    if resp.status not in (200, 204):
+        raise RuntimeError(f"মেসেজ ডিলিট ব্যর্থ ({resp.status})")
+
+
+async def delete_account(session: aiohttp.ClientSession, base: str, token: str, account_id: str):
+    resp = await request_with_retry(
+        session,
+        "DELETE",
+        f"{base}/accounts/{account_id}",
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    if resp.status not in (200, 204):
+        raise RuntimeError(f"অ্যাকাউন্ট ডিলিট ব্যর্থ ({resp.status})")
 
 
 # ============================================================
@@ -163,6 +229,10 @@ def main_menu():
     return InlineKeyboardMarkup(keyboard)
 
 
+async def send_status(context: ContextTypes.DEFAULT_TYPE, chat_id: int, text: str):
+    return await context.bot.send_message(chat_id=chat_id, text=text)
+
+
 # ============================================================
 #  Bot হ্যান্ডলার
 # ============================================================
@@ -172,7 +242,11 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "আপনি একটি অস্থায়ী ইমেইল তৈরি করে সেখানে আসা মেসেজ পড়তে পারবেন।\n"
         "নিচের বাটন থেকে শুরু করুন।"
     )
-    await update.message.reply_text(text, reply_markup=main_menu())
+    await context.bot.send_message(
+        chat_id=update.effective_chat.id,
+        text=text,
+        reply_markup=main_menu(),
+    )
 
 
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -184,41 +258,39 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/delete — অ্যাকাউন্ট ডিলিট\n\n"
         "ইনবক্সে মেসেজে ক্লিক করলে বিস্তারিত দেখাবে, এবং 🗑️ চেপে ডিলিট করতে পারবেন।"
     )
-    await update.message.reply_text(text, parse_mode="Markdown")
+    await context.bot.send_message(
+        chat_id=update.effective_chat.id, text=text, parse_mode="Markdown"
+    )
 
 
 async def new_email(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
-    message = update.effective_message
+    chat_id = update.effective_chat.id
 
-    status = await message.reply_text("⏳ নতুন ইমেইল তৈরি হচ্ছে...")
+    status = await send_status(context, chat_id, "⏳ নতুন ইমেইল তৈরি হচ্ছে...")
 
     async with aiohttp.ClientSession() as session:
         try:
-            # পুরনো অ্যাকাউন্ট থাকলে ডিলিট করার চেষ্টা (ব্যর্থ হলেও সমস্যা নেই)
             old = await get_user(user_id)
             if old:
+                old_base, _, _, old_token, old_id = old
                 try:
-                    await delete_account(session, old[2], old[3])
+                    await delete_account(session, old_base, old_token, old_id)
                 except Exception:
                     pass
 
-            domains = await fetch_domains(session)
-            if not domains:
-                await status.edit_text("❌ কোনো ডোমেইন পাওয়া যায়নি। পরে চেষ্টা করুন।")
-                return
-
+            base, domains = await get_working_domains(session)
             domain = domains[0]
             address = f"{random_username()}@{domain}"
             password = random_password()
 
-            account = await create_account(session, address, password)
-            token_data = await get_token(session, address, password)
+            account = await create_account(session, base, address, password)
+            token_data = await get_token(session, base, address, password)
 
             account_id = account.get("id", token_data.get("id"))
             token = token_data["token"]
 
-            await save_user(user_id, address, password, token, account_id)
+            await save_user(user_id, base, address, password, token, account_id)
 
             text = (
                 "✅ আপনার নতুন অস্থায়ী ইমেইল:\n\n"
@@ -233,19 +305,19 @@ async def new_email(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def inbox(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
-    message = update.effective_message
-    status = await message.reply_text("📬 ইনবক্স লোড হচ্ছে...")
+    chat_id = update.effective_chat.id
+    status = await send_status(context, chat_id, "📬 ইনবক্স লোড হচ্ছে...")
 
     user = await get_user(user_id)
     if not user:
-        await status.edit_text("আগে /new দিয়ে একটি ইমেইল তৈরি করুন।")
+        await status.edit_text("আগে /new বা 🆕 বাটন দিয়ে একটি ইমেইল তৈরি করুন।")
         return
 
-    address, _, token, _ = user
+    base, address, _, token, _ = user
 
     async with aiohttp.ClientSession() as session:
         try:
-            messages = await get_messages(session, token)
+            messages = await get_messages(session, base, token)
         except Exception as e:
             await status.edit_text(f"❌ ইনবক্স লোড ব্যর্থ: {e}")
             return
@@ -260,7 +332,7 @@ async def inbox(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     keyboard = []
-    for msg in messages[:10]:  # Telegram মেসেজ লিমিটের জন্য সর্বোচ্চ ১০টি
+    for msg in messages[:10]:
         sender = msg.get("from", {}).get("address", "Unknown")
         subject = msg.get("subject") or "(No Subject)"
         label = f"📩 {subject[:35]} — {sender[:25]}"
@@ -274,31 +346,67 @@ async def inbox(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 
+async def delete_account_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    chat_id = update.effective_chat.id
+
+    user = await get_user(user_id)
+    if not user:
+        await send_status(context, chat_id, "আপনার কোনো অ্যাকাউন্ট নেই।")
+        return
+
+    base, address, _, token, account_id = user
+    async with aiohttp.ClientSession() as session:
+        try:
+            await delete_account(session, base, token, account_id)
+        except Exception:
+            pass
+
+    await remove_user(user_id)
+    await send_status(
+        context,
+        chat_id,
+        f"🗑️ `{address}` অ্যাকাউন্ট ডিলিট করা হয়েছে।",
+    )
+
+
 async def message_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
 
     user_id = update.effective_user.id
+    chat_id = update.effective_chat.id
     data = query.data
 
     if data == "inbox":
-        # ইনবক্স রিফ্রেশের জন্য নতুন মেসেজ পাঠানো
-        await query.message.delete()
+        try:
+            await query.message.delete()
+        except Exception:
+            pass
         await inbox(update, context)
         return
 
     if data == "new_email":
-        await query.message.delete()
+        try:
+            await query.message.delete()
+        except Exception:
+            pass
         await new_email(update, context)
         return
 
     if data == "help":
-        await query.message.delete()
+        try:
+            await query.message.delete()
+        except Exception:
+            pass
         await help_command(update, context)
         return
 
     if data == "delete_account":
-        await query.message.delete()
+        try:
+            await query.message.delete()
+        except Exception:
+            pass
         await delete_account_command(update, context)
         return
 
@@ -306,13 +414,13 @@ async def message_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         message_id = data.split(":", 1)[1]
         user = await get_user(user_id)
         if not user:
-            await query.edit_message_text("আগে /new দিয়ে ইমেইল তৈরি করুন।")
+            await query.edit_message_text("আগে নতুন ইমেইল তৈরি করুন।")
             return
 
-        _, _, token, _ = user
+        base, _, _, token, _ = user
         async with aiohttp.ClientSession() as session:
             try:
-                msg = await get_message(session, token, message_id)
+                msg = await get_message(session, base, token, message_id)
             except Exception as e:
                 await query.edit_message_text(f"❌ মেসেজ লোড ব্যর্থ: {e}")
                 return
@@ -351,62 +459,61 @@ async def message_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         message_id = data.split(":", 1)[1]
         user = await get_user(user_id)
         if not user:
-            await query.edit_message_text("আগে /new দিয়ে ইমেইল তৈরি করুন।")
+            await query.edit_message_text("আগে নতুন ইমেইল তৈরি করুন।")
             return
 
-        _, _, token, _ = user
+        base, _, _, token, _ = user
         async with aiohttp.ClientSession() as session:
             try:
-                await delete_message(session, token, message_id)
+                await delete_message(session, base, token, message_id)
             except Exception as e:
                 await query.answer(f"ডিলিট ব্যর্থ: {e}", show_alert=True)
                 return
 
         await query.answer("✅ মেসেজ ডিলিট হয়েছে।")
-        await query.message.delete()
+        try:
+            await query.message.delete()
+        except Exception:
+            pass
         await inbox(update, context)
 
 
-async def delete_account_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user_id = update.effective_user.id
-    message = update.effective_message
-
-    user = await get_user(user_id)
-    if not user:
-        await message.reply_text("আপনার কোনো অ্যাকাউন্ট নেই।")
-        return
-
-    address, _, token, account_id = user
-    async with aiohttp.ClientSession() as session:
-        try:
-            await delete_account(session, token, account_id)
-        except Exception:
-            pass  # সার্ভারে অ্যাকাউন্ট না থাকলেও লোকাল ডাটা মুছে ফেলব
-
-    await remove_user(user_id)
-    await message.reply_text(f"🗑️ `{address}` অ্যাকাউন্ট ডিলিট করা হয়েছে।", parse_mode="Markdown")
+# ============================================================
+#  Render Health Check Web Server
+# ============================================================
+async def health_check(request):
+    return web.Response(text="Temp Mail Bot is running!")
 
 
-async def inbox_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await inbox(update, context)
+async def start_web_server():
+    port = int(os.getenv("PORT", "8080"))
+    web_app = web.Application()
+    web_app.router.add_get("/", health_check)
+    runner = web.AppRunner(web_app)
+    await runner.setup()
+    site = web.TCPSite(runner, "0.0.0.0", port)
+    await site.start()
+
+
+async def post_init(application: Application):
+    await init_db()
+    asyncio.create_task(start_web_server())
 
 
 # ============================================================
 #  মেইন
 # ============================================================
 def main():
-    if BOT_TOKEN == "YOUR_BOT_TOKEN_HERE":
-        print("❌ BOT_TOKEN সেট করুন (environment variable অথবা কোডে বসিয়ে)।")
+    if BOT_TOKEN == "YOUR_BOT_TOKEN_HERE" or not BOT_TOKEN:
+        print("❌ BOT_TOKEN সেট করুন (Render Environment Variables-এ)।")
         return
 
-    asyncio.run(init_db())
-
-    app = Application.builder().token(BOT_TOKEN).build()
+    app = Application.builder().token(BOT_TOKEN).post_init(post_init).build()
 
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("help", help_command))
     app.add_handler(CommandHandler("new", new_email))
-    app.add_handler(CommandHandler("mail", inbox_command))
+    app.add_handler(CommandHandler("mail", inbox))
     app.add_handler(CommandHandler("delete", delete_account_command))
     app.add_handler(CallbackQueryHandler(message_callback))
 
