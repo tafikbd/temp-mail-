@@ -21,7 +21,7 @@ from telegram.ext import (
 BOT_TOKEN = os.getenv("BOT_TOKEN", "YOUR_BOT_TOKEN_HERE")
 DB_PATH = "tempmail_bot.db"
 
-API_BASES = ["https://api.mail.gw", "https://api.mail.tm"]
+API_BASE = "https://www.1secmail.com/api/v1/"
 
 HEADERS = {
     "User-Agent": (
@@ -30,14 +30,10 @@ HEADERS = {
         "Chrome/124.0.0.0 Safari/537.36"
     ),
     "Accept": "application/json",
-    "Content-Type": "application/json",
 }
 
-_WORKING_BASE = None
-
-
 # ============================================================
-#  ডাটাবেজ হেল্পার
+#  ডাটাবেজ হেল্পার (প্রতি ইউজারের ইমেইল সেভ করে)
 # ============================================================
 async def init_db():
     async with aiosqlite.connect(DB_PATH) as db:
@@ -45,11 +41,7 @@ async def init_db():
             """
             CREATE TABLE IF NOT EXISTS users (
                 user_id INTEGER PRIMARY KEY,
-                base_url TEXT NOT NULL,
-                address TEXT NOT NULL,
-                password TEXT NOT NULL,
-                token TEXT NOT NULL,
-                account_id TEXT NOT NULL
+                email TEXT NOT NULL
             )
             """
         )
@@ -59,28 +51,19 @@ async def init_db():
 async def get_user(user_id: int):
     async with aiosqlite.connect(DB_PATH) as db:
         async with db.execute(
-            "SELECT base_url, address, password, token, account_id FROM users WHERE user_id = ?",
-            (user_id,),
+            "SELECT email FROM users WHERE user_id = ?", (user_id,)
         ) as cur:
             return await cur.fetchone()
 
 
-async def save_user(
-    user_id: int, base_url: str, address: str, password: str, token: str, account_id: str
-):
+async def save_user(user_id: int, email: str):
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute(
             """
-            INSERT INTO users (user_id, base_url, address, password, token, account_id)
-            VALUES (?, ?, ?, ?, ?, ?)
-            ON CONFLICT(user_id) DO UPDATE SET
-                base_url = excluded.base_url,
-                address = excluded.address,
-                password = excluded.password,
-                token = excluded.token,
-                account_id = excluded.account_id
+            INSERT INTO users (user_id, email) VALUES (?, ?)
+            ON CONFLICT(user_id) DO UPDATE SET email = excluded.email
             """,
-            (user_id, base_url, address, password, token, account_id),
+            (user_id, email),
         )
         await db.commit()
 
@@ -90,141 +73,49 @@ async def remove_user(user_id: int):
         await db.execute("DELETE FROM users WHERE user_id = ?", (user_id,))
         await db.commit()
 
-
 # ============================================================
-#  Temp Mail API কল
+#  1secmail API কল
 # ============================================================
-async def request_with_retry(session: aiohttp.ClientSession, method: str, url: str, **kwargs):
-    headers = {**HEADERS, **kwargs.pop("headers", {})}
-    resp = None
-    for attempt in range(3):
-        resp = await session.request(method, url, headers=headers, **kwargs)
-        if resp.status == 429:
-            await resp.release()
-            await asyncio.sleep(1.5 * (attempt + 1))
-            continue
-        return resp
-    return resp
+async def get_domains(session: aiohttp.ClientSession):
+    params = {"action": "getDomainList"}
+    async with session.get(API_BASE, params=params, headers=HEADERS) as resp:
+        resp.raise_for_status()
+        return await resp.json()
 
 
-async def get_working_domains(session: aiohttp.ClientSession):
-    global _WORKING_BASE
-
-    bases = []
-    if _WORKING_BASE:
-        bases.append(_WORKING_BASE)
-    for b in API_BASES:
-        if b not in bases:
-            bases.append(b)
-
-    last_error = None
-    for base in bases:
-        try:
-            resp = await request_with_retry(session, "GET", f"{base}/domains")
-            if resp.status == 200:
-                data = await resp.json()
-                domains = data.get("hydra:member", data.get("data", []))
-                active = [d["domain"] for d in domains if d.get("isActive", True)]
-                if active:
-                    _WORKING_BASE = base
-                    return base, active
-            else:
-                last_error = f"{base} -> HTTP {resp.status}"
-        except Exception as e:
-            last_error = f"{base} -> {e}"
-
-    raise RuntimeError(f"কোনো সক্রিয় ডোমেইন পাওয়া যায়নি ({last_error})")
+async def gen_random_mailbox(session: aiohttp.ClientSession):
+    params = {"action": "genRandomMailbox", "count": 1}
+    async with session.get(API_BASE, params=params, headers=HEADERS) as resp:
+        resp.raise_for_status()
+        data = await resp.json()
+        return data[0]  # returns email string
 
 
-async def create_account(session: aiohttp.ClientSession, base: str, address: str, password: str):
-    resp = await request_with_retry(
-        session,
-        "POST",
-        f"{base}/accounts",
-        json={"address": address, "password": password},
-    )
-    if resp.status not in (200, 201):
-        text = await resp.text()
-        raise RuntimeError(f"অ্যাকাউন্ট তৈরি ব্যর্থ ({resp.status}): {text[:150]}")
-    return await resp.json()
+async def get_messages(session: aiohttp.ClientSession, email: str):
+    login, domain = email.split("@")
+    params = {"action": "getMessages", "login": login, "domain": domain}
+    async with session.get(API_BASE, params=params, headers=HEADERS) as resp:
+        resp.raise_for_status()
+        return await resp.json()
 
 
-async def get_token(session: aiohttp.ClientSession, base: str, address: str, password: str):
-    resp = await request_with_retry(
-        session,
-        "POST",
-        f"{base}/token",
-        json={"address": address, "password": password},
-    )
-    if resp.status != 200:
-        text = await resp.text()
-        raise RuntimeError(f"টোকেন পাওয়া ব্যর্থ ({resp.status}): {text[:150]}")
-    return await resp.json()
-
-
-async def get_messages(session: aiohttp.ClientSession, base: str, token: str):
-    resp = await request_with_retry(
-        session,
-        "GET",
-        f"{base}/messages",
-        headers={"Authorization": f"Bearer {token}"},
-    )
-    if resp.status != 200:
-        text = await resp.text()
-        raise RuntimeError(f"ইনবক্স লোড ব্যর্থ ({resp.status}): {text[:150]}")
-    data = await resp.json()
-    return data.get("hydra:member", data.get("data", []))
-
-
-async def get_message(session: aiohttp.ClientSession, base: str, token: str, message_id: str):
-    resp = await request_with_retry(
-        session,
-        "GET",
-        f"{base}/messages/{message_id}",
-        headers={"Authorization": f"Bearer {token}"},
-    )
-    if resp.status != 200:
-        raise RuntimeError(f"মেসেজ লোড ব্যর্থ ({resp.status})")
-    return await resp.json()
-
-
-async def delete_message(session: aiohttp.ClientSession, base: str, token: str, message_id: str):
-    resp = await request_with_retry(
-        session,
-        "DELETE",
-        f"{base}/messages/{message_id}",
-        headers={"Authorization": f"Bearer {token}"},
-    )
-    if resp.status not in (200, 204):
-        raise RuntimeError(f"মেসেজ ডিলিট ব্যর্থ ({resp.status})")
-
-
-async def delete_account(session: aiohttp.ClientSession, base: str, token: str, account_id: str):
-    resp = await request_with_retry(
-        session,
-        "DELETE",
-        f"{base}/accounts/{account_id}",
-        headers={"Authorization": f"Bearer {token}"},
-    )
-    if resp.status not in (200, 204):
-        raise RuntimeError(f"অ্যাকাউন্ট ডিলিট ব্যর্থ ({resp.status})")
-
+async def read_message(session: aiohttp.ClientSession, email: str, msg_id: int):
+    login, domain = email.split("@")
+    params = {
+        "action": "readMessage",
+        "login": login,
+        "domain": domain,
+        "id": msg_id,
+    }
+    async with session.get(API_BASE, params=params, headers=HEADERS) as resp:
+        resp.raise_for_status()
+        return await resp.json()
 
 # ============================================================
 #  ইউটিলিটি
 # ============================================================
-def random_username(length=10):
-    chars = string.ascii_lowercase + string.digits
-    return "".join(secrets.choice(chars) for _ in range(length))
-
-
-def random_password(length=14):
-    chars = string.ascii_letters + string.digits + "!@#$%^&*"
-    return "".join(secrets.choice(chars) for _ in range(length))
-
-
-def strip_html(text: str) -> str:
-    clean = re.sub(r"<[^>]+>", " ", text)
+def strip_html(html_text: str) -> str:
+    clean = re.sub(r"<[^>]+>", " ", html_text)
     clean = re.sub(r"\s+", " ", clean).strip()
     return clean
 
@@ -246,18 +137,16 @@ def main_menu():
     ]
     return InlineKeyboardMarkup(keyboard)
 
-
 async def send_status(context: ContextTypes.DEFAULT_TYPE, chat_id: int, text: str, **kwargs):
     return await context.bot.send_message(chat_id=chat_id, text=text, **kwargs)
-
 
 # ============================================================
 #  Bot হ্যান্ডলার
 # ============================================================
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text = (
-        "👋 স্বাগতম! আমি একটি Temp Mail Bot।\n\n"
-        "আপনি একটি অস্থায়ী ইমেইল তৈরি করে সেখানে আসা মেসেজ পড়তে পারবেন।\n"
+        "👋 স্বাগতম! আমি একটি Temp Mail Bot (1secmail powered)।\n\n"
+        "আপনি একটি অস্থায়ী ইমেইল তৈরি করে সেখানে আসা মেসেজ পড়তে পারবেন।\n"
         "নিচের বাটন থেকে শুরু করুন।"
     )
     await send_status(context, update.effective_chat.id, text, reply_markup=main_menu())
@@ -270,7 +159,7 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/new — নতুন ইমেইল তৈরি\n"
         "/mail — ইনবক্স দেখুন\n"
         "/delete — অ্যাকাউন্ট ডিলিট\n\n"
-        "ইনবক্সে মেসেজে ক্লিক করলে বিস্তারিত দেখাবে, এবং 🗑️ চেপে ডিলিট করতে পারবেন।"
+        "ইনবক্সে মেসেজে ক্লিক করলে বিস্তারিত দেখাবে।"
     )
     await send_status(context, update.effective_chat.id, text, parse_mode="HTML")
 
@@ -283,36 +172,17 @@ async def new_email(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     async with aiohttp.ClientSession() as session:
         try:
-            old = await get_user(user_id)
-            if old:
-                old_base, _, _, old_token, old_id = old
-                try:
-                    await delete_account(session, old_base, old_token, old_id)
-                except Exception:
-                    pass
-
-            base, domains = await get_working_domains(session)
-            domain = domains[0]
-            address = f"{random_username()}@{domain}"
-            password = random_password()
-
-            account = await create_account(session, base, address, password)
-            token_data = await get_token(session, base, address, password)
-
-            account_id = account.get("id", token_data.get("id"))
-            token = token_data["token"]
-
-            await save_user(user_id, base, address, password, token, account_id)
+            email = await gen_random_mailbox(session)
+            await save_user(user_id, email)
 
             text = (
-                "✅ আপনার নতুন অস্থায়ী ইমেইল:\n\n"
-                f"<code>{esc(address)}</code>\n\n"
-                "এই ঠিকানায় যেকোনো মেসেজ পাঠান, তারপর 📥 ইনবক্স চেক করুন।"
+                "✅ আপনার নতুন অস্থায়ী ইমেইল:\n\n"
+                f"<code>{esc(email)}</code>\n\n"
+                "এই ঠিকানায় যেকোনো মেসেজ পাঠান, তারপর 📥 ইনবক্স চেক করুন।"
             )
             await status.edit_text(text, parse_mode="HTML")
-
         except Exception as e:
-            await status.edit_text(f"❌ সমস্যা হয়েছে: {esc(str(e))}", parse_mode="HTML")
+            await status.edit_text(f"❌ সমস্যা হয়েছে: {esc(str(e))}", parse_mode="HTML")
 
 
 async def inbox(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -322,14 +192,14 @@ async def inbox(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     user = await get_user(user_id)
     if not user:
-        await status.edit_text("আগে /new বা 🆕 বাটন দিয়ে একটি ইমেইল তৈরি করুন।")
+        await status.edit_text("আগে /new বা 🆕 বাটন দিয়ে একটি ইমেইল তৈরি করুন।")
         return
 
-    base, address, _, token, _ = user
+    email = user[0]
 
     async with aiohttp.ClientSession() as session:
         try:
-            messages = await get_messages(session, base, token)
+            messages = await get_messages(session, email)
         except Exception as e:
             await status.edit_text(f"❌ ইনবক্স লোড ব্যর্থ: {esc(str(e))}", parse_mode="HTML")
             return
@@ -337,7 +207,7 @@ async def inbox(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not messages:
         keyboard = [[InlineKeyboardButton("🔄 রিফ্রেশ", callback_data="inbox")]]
         await status.edit_text(
-            f"📭 <code>{esc(address)}</code>-এ কোনো মেসেজ নেই।",
+            f"📭 <code>{esc(email)}</code>-এ কোনো মেসেজ নেই।",
             parse_mode="HTML",
             reply_markup=InlineKeyboardMarkup(keyboard),
         )
@@ -345,14 +215,14 @@ async def inbox(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     keyboard = []
     for msg in messages[:10]:
-        sender = msg.get("from", {}).get("address", "Unknown")
+        sender = msg.get("from", "Unknown")
         subject = msg.get("subject") or "(No Subject)"
         label = f"📩 {subject[:32]} — {sender[:22]}"
         keyboard.append([InlineKeyboardButton(label, callback_data=f"msg:{msg['id']}")])
 
     keyboard.append([InlineKeyboardButton("🔄 রিফ্রেশ", callback_data="inbox")])
     await status.edit_text(
-        f"📬 <code>{esc(address)}</code> — {len(messages)}টি মেসেজ",
+        f"📬 <code>{esc(email)}</code> — {len(messages)}টি মেসেজ",
         parse_mode="HTML",
         reply_markup=InlineKeyboardMarkup(keyboard),
     )
@@ -367,18 +237,12 @@ async def delete_account_command(update: Update, context: ContextTypes.DEFAULT_T
         await send_status(context, chat_id, "আপনার কোনো অ্যাকাউন্ট নেই।")
         return
 
-    base, address, _, token, account_id = user
-    async with aiohttp.ClientSession() as session:
-        try:
-            await delete_account(session, base, token, account_id)
-        except Exception:
-            pass
-
+    email = user[0]
     await remove_user(user_id)
     await send_status(
         context,
         chat_id,
-        f"🗑️ <code>{esc(address)}</code> অ্যাকাউন্ট ডিলিট করা হয়েছে।",
+        f"🗑️ <code>{esc(email)}</code> অ্যাকাউন্ট ডিলিট করা হয়েছে।",
         parse_mode="HTML",
     )
 
@@ -423,43 +287,35 @@ async def message_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     if data.startswith("msg:"):
-        message_id = data.split(":", 1)[1]
+        message_id = int(data.split(":", 1)[1])
         user = await get_user(user_id)
         if not user:
             await query.edit_message_text("আগে নতুন ইমেইল তৈরি করুন।")
             return
 
-        base, _, _, token, _ = user
+        email = user[0]
         async with aiohttp.ClientSession() as session:
             try:
-                msg = await get_message(session, base, token, message_id)
+                msg = await read_message(session, email, message_id)
             except Exception as e:
                 await query.edit_message_text(f"❌ মেসেজ লোড ব্যর্থ: {esc(str(e))}", parse_mode="HTML")
                 return
 
-        sender = msg.get("from", {}).get("address", "Unknown")
+        sender = msg.get("from", "Unknown")
         subject = msg.get("subject") or "(No Subject)"
-        body = msg.get("text") or ""
-        if not body and msg.get("html"):
-            body = strip_html(msg["html"])
+        body = msg.get("textBody") or msg.get("body") or ""
+        if not body and msg.get("htmlBody"):
+            body = strip_html(msg["htmlBody"])
         body = body[:3500]
-
-        attachments = msg.get("attachments", [])
-        attach_text = ""
-        if attachments:
-            names = [a.get("filename", "file") for a in attachments]
-            attach_text = "\n\n📎 সংযুক্তি: " + ", ".join(names)
 
         text = (
             f"📧 <b>{esc(subject)}</b>\n"
             f"👤 প্রেরক: <code>{esc(sender)}</code>\n\n"
             f"{esc(body) if body else '(কোনো টেক্সট বডি নেই)'}"
-            f"{esc(attach_text)}"
         )
 
         keyboard = [
             [
-                InlineKeyboardButton("🗑️ ডিলিট", callback_data=f"del:{message_id}"),
                 InlineKeyboardButton("⬅️ ইনবক্সে ফিরুন", callback_data="inbox"),
             ]
         ]
@@ -467,31 +323,8 @@ async def message_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             text, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(keyboard)
         )
 
-    elif data.startswith("del:"):
-        message_id = data.split(":", 1)[1]
-        user = await get_user(user_id)
-        if not user:
-            await query.edit_message_text("আগে নতুন ইমেইল তৈরি করুন।")
-            return
-
-        base, _, _, token, _ = user
-        async with aiohttp.ClientSession() as session:
-            try:
-                await delete_message(session, base, token, message_id)
-            except Exception as e:
-                await query.answer(f"ডিলিট ব্যর্থ: {e}", show_alert=True)
-                return
-
-        await query.answer("✅ মেসেজ ডিলিট হয়েছে।")
-        try:
-            await query.message.delete()
-        except Exception:
-            pass
-        await inbox(update, context)
-
-
 # ============================================================
-#  অ্যাপ ইনিশিয়ালাইজেশন ও Webhook/Polling
+#  অ্যাপ ইনিশিয়ালাইজেশন ও Webhook/Polling
 # ============================================================
 async def post_init(application: Application):
     await init_db()
@@ -515,7 +348,6 @@ def main():
     port = int(os.getenv("PORT", "8080"))
 
     if render_url:
-        # Render-এ Webhook মোড (Conflict এরর স্থায়ীভাবে দূর করে)
         print(f"🌐 Webhook মোডে চালু হচ্ছে: {render_url}/webhook")
         app.run_webhook(
             listen="0.0.0.0",
@@ -525,7 +357,6 @@ def main():
             drop_pending_updates=True,
         )
     else:
-        # লোকাল পিসিতে Polling মোড
         print("🤖 Polling মোডে চালু হচ্ছে...")
         app.run_polling(drop_pending_updates=True)
 
