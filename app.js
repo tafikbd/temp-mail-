@@ -17,10 +17,10 @@ const SERVER_TOAST_GAP_MS = 20000; // don't spam the "server waking" toast
 const EXPIRE_RETRY_GAP_MS = 15000; // wait between auto-regeneration attempts
 
 const DOMAINS = [
-  { name: "guerrillamailblock.com", tag: "rec" },
-  { name: "sharklasers.com", tag: "fast" },
-  { name: "pokemail.net", tag: null },
-  { name: "spam4.me", tag: null }
+  { name: "cs.email", tag: "rec" },
+  { name: "grr.la", tag: "fast" },
+  { name: "spam4.me", tag: null },
+  { name: "pokemail.net", tag: null }
 ];
 
 /* ---------------------------------------------------------
@@ -76,6 +76,15 @@ const I18N = {
     c_allTitle: "সব বার্তা মুছবেন?", c_allText: "এই ইনবক্সের সব বার্তা স্থায়ীভাবে মুছে যাবে।",
     c_accTitle: "অ্যাকাউন্ট মুছবেন?", c_accText: "আপনার সব ইমেইল ও বার্তা স্থায়ীভাবে মুছে যাবে। এটি ফেরানো যাবে না।",
     del: "মুছুন", fwdText: "আমার অস্থায়ী ইমেইল",
+    t_domainFail: "ডোমেইন পরিবর্তন করা যায়নি, আবার চেষ্টা করুন",
+    qaCompose: "মেইল পাঠান", qaComposeSub: "নতুন মেইল পাঠান",
+    cmpBtn: "মেইল পাঠান", cmpTitle: "নতুন মেইল",
+    cmpFrom: "প্রেরক", cmpTo: "প্রাপক", cmpSubject: "বিষয়", cmpBody: "বার্তা",
+    cmpToPh: "example@mail.com", cmpSubjectPh: "মেইলের বিষয়", cmpBodyPh: "এখানে আপনার বার্তা লিখুন…",
+    cmpSend: "পাঠান", cmpSending: "পাঠানো হচ্ছে...",
+    cmpNote: "কখনও কখনও মেইল পাঠানো সীমিত বা দেরি হতে পারে।",
+    t_sent: "মেইল পাঠানো হয়েছে ✓", t_sendFail: "মেইল পাঠানো যায়নি",
+    t_noTo: "সঠিক প্রাপকের ইমেইল দিন", t_noSubject: "মেইলের বিষয় লিখুন", t_noBody: "বার্তা লিখুন",
   },
   en: {
     tagline: "Temporary email • fast & secure",
@@ -117,6 +126,15 @@ const I18N = {
     c_allTitle: "Delete all messages?", c_allText: "Every message in this inbox will be permanently removed.",
     c_accTitle: "Delete account?", c_accText: "All your emails and messages will be permanently deleted. This cannot be undone.",
     del: "Delete", fwdText: "My temporary email",
+    t_domainFail: "Couldn't change domain, please try again",
+    qaCompose: "Compose Mail", qaComposeSub: "Send a new email",
+    cmpBtn: "Compose", cmpTitle: "New Email",
+    cmpFrom: "From", cmpTo: "To", cmpSubject: "Subject", cmpBody: "Message",
+    cmpToPh: "example@mail.com", cmpSubjectPh: "Email subject", cmpBodyPh: "Write your message here…",
+    cmpSend: "Send", cmpSending: "Sending...",
+    cmpNote: "Sending may occasionally be limited or delayed.",
+    t_sent: "Email sent ✓", t_sendFail: "Could not send email",
+    t_noTo: "Enter a valid recipient email", t_noSubject: "Enter a subject", t_noBody: "Write a message",
   },
 };
 
@@ -130,7 +148,7 @@ const state = {
   lang: "bn",
   theme: (tg && tg.colorScheme) || "dark",
   username: "Asikttttr45gmail",
-  domain: DOMAINS[0].name,
+  domain: "cs.email",
   expiresAt: now() + DEFAULT_LIFETIME_SEC * 1000,
   totalMs: DEFAULT_LIFETIME_SEC * 1000,
   inboxes: [], // empty by default (no fake demo inboxes)
@@ -191,7 +209,7 @@ function toast(text, kind = "success") {
   el.className = "toast show " + (kind === "success" ? "" : kind);
   $("#toastText").textContent = text;
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => el.classList.remove("show"), 2300);
+  toastTimer = setTimeout(() => el.classList.remove("show"), kind === "error" ? 3800 : 2300);
   haptic(kind === "error" ? "error" : "success");
 }
 
@@ -268,7 +286,11 @@ async function api(path, options = {}) {
         ...(options.headers || {}),
       },
     });
-    if (!res.ok) throw new Error("HTTP " + res.status);
+    if (!res.ok) {
+      const err = new Error("HTTP " + res.status);
+      try { err.data = await res.json(); } catch (_) { /* no JSON body */ }
+      throw err;
+    }
     return await res.json();
   } finally {
     clearTimeout(timer);
@@ -425,22 +447,39 @@ function applyEmailFromResponse(data) {
   return true;
 }
 
+/* Returns true on success, false if the real API failed (nothing is changed then). */
 async function changeDomain(domain) {
   let data = null;
   try {
     data = await api("/api/domain", { method: "POST", body: JSON.stringify({ email: fullEmail(), domain }) });
   } catch (e) {
+    if (API_CONFIGURED) return false; // real backend failed: don't pretend it worked
     noteOffline();
     await sleep(250);
   }
   if (!applyEmailFromResponse(data)) {
-    // No email in response (or offline/mock): apply the chosen domain locally
+    // No email in response (or mock mode): apply the chosen domain locally
     state.domain = domain;
     persistEmail();
     renderEmail();
     renderDomains();
   }
   return true;
+}
+
+/* Send an email via the backend. Returns { ok, error }. */
+async function sendEmail(to, subject, body) {
+  try {
+    const data = await api("/api/send", {
+      method: "POST",
+      body: JSON.stringify({ email: fullEmail(), to, subject, body }),
+    });
+    if (data && data.ok) return { ok: true };
+    return { ok: false, error: data && data.error ? String(data.error) : "" };
+  } catch (e) {
+    const err = e && e.data && e.data.error ? String(e.data.error) : "";
+    return { ok: false, error: err };
+  }
 }
 
 async function extendEmail(seconds = EXTEND_SEC) {
@@ -482,6 +521,7 @@ function applyI18n() {
   renderDomains();
   renderMyInboxes();
   renderMessages();
+  applyComposeI18n();
 }
 
 function renderEmail() {
@@ -695,10 +735,33 @@ async function actionExtend() {
   toast(t("t_extended"));
 }
 
+let changingDomain = false;
 async function actionChangeDomain(domain) {
-  if (domain === state.domain) return;
-  await changeDomain(domain); // updates state, persists and re-renders email + domains
-  toast(t("t_domain"));
+  if (domain === state.domain || changingDomain) return;
+  changingDomain = true;
+  const list = $("#domainList");
+  list.style.opacity = ".6";
+  list.style.pointerEvents = "none";
+  try {
+    const ok = await changeDomain(domain); // updates username/domain from the API response
+    if (!ok) { toast(t("t_domainFail"), "error"); return; }
+    // New address => fresh inbox and fresh countdown
+    state.messages = [];
+    state.selectedId = null;
+    state.mockTick = 1;
+    state.totalMs = DEFAULT_LIFETIME_SEC * 1000;
+    state.expiresAt = now() + state.totalMs;
+    persistEmail();
+    renderEmail();
+    renderDomains();
+    renderMessages();
+    tick();
+    toast(t("t_domain"));
+  } finally {
+    changingDomain = false;
+    list.style.opacity = "";
+    list.style.pointerEvents = "";
+  }
 }
 
 function actionSwitchInbox(id) {
@@ -841,6 +904,181 @@ function openQr() {
   }
   $("#qrEmail").textContent = fullEmail();
   openModal("qrModal");
+}
+
+/* ---------------------------------------------------------
+   COMPOSE / SEND EMAIL
+   The modal, its styles and the two entry buttons (Home card +
+   Inbox button) are injected from here, so index.html / style.css
+   keep working unchanged.
+--------------------------------------------------------- */
+const COMPOSE_CSS = `
+.cmp-modal{position:fixed;inset:0;z-index:1200;display:flex;align-items:flex-end;justify-content:center;visibility:hidden;pointer-events:none}
+.cmp-modal.open{visibility:visible;pointer-events:auto}
+.cmp-backdrop{position:absolute;inset:0;background:rgba(3,7,18,.55);-webkit-backdrop-filter:blur(6px);backdrop-filter:blur(6px);opacity:0;transition:opacity .25s ease}
+.cmp-modal.open .cmp-backdrop{opacity:1}
+.cmp-sheet{--cmp-bg:rgba(18,25,48,.93);--cmp-border:rgba(255,255,255,.12);--cmp-text:#eef2ff;--cmp-hint:#93a0c0;--cmp-field:rgba(255,255,255,.06);
+  position:relative;width:100%;max-width:520px;max-height:92vh;overflow-y:auto;padding:10px 18px calc(18px + env(safe-area-inset-bottom));
+  border-radius:26px 26px 0 0;background:var(--cmp-bg);border:1px solid var(--cmp-border);border-bottom:0;color:var(--cmp-text);
+  -webkit-backdrop-filter:blur(24px) saturate(160%);backdrop-filter:blur(24px) saturate(160%);box-shadow:0 -20px 60px rgba(0,0,0,.45);
+  transform:translateY(100%);transition:transform .3s cubic-bezier(.2,.8,.2,1)}
+:root[data-theme="light"] .cmp-sheet{--cmp-bg:rgba(255,255,255,.95);--cmp-border:rgba(15,23,42,.1);--cmp-text:#0f172a;--cmp-hint:#64748b;--cmp-field:rgba(15,23,42,.05);box-shadow:0 -20px 60px rgba(15,23,42,.18)}
+.cmp-modal.open .cmp-sheet{transform:translateY(0)}
+.cmp-grab{width:42px;height:4px;border-radius:4px;background:var(--cmp-border);margin:0 auto 12px}
+.cmp-head{display:flex;align-items:center;justify-content:space-between;margin-bottom:14px}
+.cmp-title{display:flex;align-items:center;gap:10px;font-size:18px;font-weight:700}
+.cmp-title i{width:36px;height:36px;border-radius:12px;display:grid;place-items:center;color:#fff;font-size:15px;background:linear-gradient(135deg,#3b82f6,#6366f1);box-shadow:0 6px 18px rgba(59,130,246,.35)}
+.cmp-x{width:34px;height:34px;border:0;border-radius:50%;background:var(--cmp-field);color:var(--cmp-hint);cursor:pointer;font-size:15px}
+.cmp-field{display:block;margin-bottom:12px}
+.cmp-field>span{display:block;font-size:12px;font-weight:600;color:var(--cmp-hint);margin:0 0 6px 4px}
+.cmp-field input,.cmp-field textarea{width:100%;box-sizing:border-box;padding:13px 14px;border-radius:14px;border:1px solid var(--cmp-border);background:var(--cmp-field);color:var(--cmp-text);font:inherit;font-size:16px;outline:none;transition:border-color .2s,box-shadow .2s}
+.cmp-field input:focus,.cmp-field textarea:focus{border-color:#3b82f6;box-shadow:0 0 0 3px rgba(59,130,246,.22)}
+.cmp-field input[readonly]{opacity:.75}
+.cmp-field textarea{min-height:140px;resize:none;line-height:1.5}
+.cmp-note{font-size:12px;color:var(--cmp-hint);margin:2px 4px 14px;display:flex;gap:6px;align-items:center}
+.cmp-actions{display:flex;gap:10px}
+.cmp-btn{flex:1;display:flex;align-items:center;justify-content:center;gap:8px;padding:14px;border-radius:16px;border:1px solid var(--cmp-border);font:inherit;font-weight:700;font-size:15px;cursor:pointer;transition:transform .15s,opacity .2s}
+.cmp-btn:active{transform:scale(.97)}
+.cmp-btn.ghost{background:var(--cmp-field);color:var(--cmp-text)}
+.cmp-btn.primary{flex:1.6;border:0;color:#fff;background:linear-gradient(135deg,#3b82f6,#6366f1);box-shadow:0 8px 22px rgba(59,130,246,.4)}
+.cmp-btn:disabled{opacity:.65;cursor:default}
+.cmp-inline-btn{display:flex;align-items:center;justify-content:center;gap:10px;width:100%;box-sizing:border-box;margin:0 0 12px;padding:14px;border:0;border-radius:16px;color:#fff;font:inherit;font-weight:700;font-size:15px;cursor:pointer;background:linear-gradient(135deg,#3b82f6,#6366f1);box-shadow:0 8px 22px rgba(59,130,246,.35);transition:transform .15s}
+.cmp-inline-btn:active{transform:scale(.98)}
+.cmp-qa-wide{grid-column:1 / -1;flex:1 1 100%;width:100%;box-sizing:border-box}
+`;
+
+let composeSending = false;
+
+function injectCompose() {
+  if ($("#composeModal")) return;
+
+  const style = document.createElement("style");
+  style.id = "composeStyles";
+  style.textContent = COMPOSE_CSS;
+  document.head.appendChild(style);
+
+  const modal = document.createElement("div");
+  modal.className = "cmp-modal";
+  modal.id = "composeModal";
+  modal.setAttribute("aria-hidden", "true");
+  modal.innerHTML = `
+    <div class="cmp-backdrop" data-cmp-close></div>
+    <div class="cmp-sheet" role="dialog" aria-modal="true">
+      <div class="cmp-grab"></div>
+      <div class="cmp-head">
+        <div class="cmp-title"><i class="fa-solid fa-paper-plane"></i><span data-i18n="cmpTitle"></span></div>
+        <button type="button" class="cmp-x" data-cmp-close aria-label="Close"><i class="fa-solid fa-xmark"></i></button>
+      </div>
+      <label class="cmp-field"><span data-i18n="cmpFrom"></span><input id="cmpFrom" type="text" readonly></label>
+      <label class="cmp-field"><span data-i18n="cmpTo"></span><input id="cmpTo" type="email" inputmode="email" autocomplete="off" autocapitalize="off" spellcheck="false"></label>
+      <label class="cmp-field"><span data-i18n="cmpSubject"></span><input id="cmpSubject" type="text" autocomplete="off"></label>
+      <label class="cmp-field"><span data-i18n="cmpBody"></span><textarea id="cmpBody"></textarea></label>
+      <div class="cmp-note"><i class="fa-regular fa-circle-question"></i><span data-i18n="cmpNote"></span></div>
+      <div class="cmp-actions">
+        <button type="button" class="cmp-btn ghost" id="cmpCancel" data-cmp-close data-i18n="cancel"></button>
+        <button type="button" class="cmp-btn primary" id="cmpSend"><i class="fa-solid fa-paper-plane"></i><span id="cmpSendLabel" data-i18n="cmpSend"></span></button>
+      </div>
+    </div>`;
+  document.body.appendChild(modal);
+
+  // Inbox view: primary Compose button just above the bottom action row
+  const fwd = $("#forwardBtn");
+  if (fwd && fwd.parentNode && fwd.parentNode.parentNode) {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.id = "composeBtn";
+    b.className = "cmp-inline-btn";
+    b.innerHTML = `<i class="fa-solid fa-paper-plane"></i><span data-i18n="cmpBtn"></span>`;
+    fwd.parentNode.parentNode.insertBefore(b, fwd.parentNode);
+    b.addEventListener("click", openCompose);
+  }
+
+  // Home view: 5th full-width quick-action card (cloned from an existing one to match its look)
+  const qaSettings = $("#qaSettings");
+  if (qaSettings && qaSettings.parentNode) {
+    const card = qaSettings.cloneNode(true);
+    card.querySelectorAll("[id]").forEach((n) => n.removeAttribute("id"));
+    card.id = "qaCompose";
+    card.classList.add("cmp-qa-wide");
+    const labels = card.querySelectorAll("[data-i18n]");
+    if (labels[0]) labels[0].setAttribute("data-i18n", "qaCompose");
+    if (labels[1]) labels[1].setAttribute("data-i18n", "qaComposeSub");
+    const ic = card.querySelector("i");
+    if (ic) ic.className = "fa-solid fa-paper-plane";
+    qaSettings.parentNode.insertBefore(card, qaSettings.nextSibling);
+    card.addEventListener("click", openCompose);
+  }
+
+  // Modal events
+  modal.addEventListener("click", (e) => { if (e.target.closest("[data-cmp-close]")) closeCompose(); });
+  $("#cmpSend").addEventListener("click", actionSendEmail);
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeCompose(); });
+}
+
+function applyComposeI18n() {
+  if (!$("#composeModal")) return;
+  [["cmpTo", "cmpToPh"], ["cmpSubject", "cmpSubjectPh"], ["cmpBody", "cmpBodyPh"]].forEach(([id, key]) => {
+    const el = $("#" + id);
+    if (el) el.placeholder = t(key);
+  });
+  if (composeSending) $("#cmpSendLabel").textContent = t("cmpSending");
+}
+
+function openCompose() {
+  const m = $("#composeModal");
+  if (!m) return;
+  $("#cmpFrom").value = fullEmail();
+  m.classList.add("open");
+  m.setAttribute("aria-hidden", "false");
+  haptic("light");
+  if (!$("#cmpTo").value) setTimeout(() => { try { $("#cmpTo").focus(); } catch (e) { /* ignore */ } }, 320);
+}
+
+function closeCompose() {
+  const m = $("#composeModal");
+  if (!m || composeSending || !m.classList.contains("open")) return;
+  m.classList.remove("open");
+  m.setAttribute("aria-hidden", "true");
+  try { document.activeElement && document.activeElement.blur(); } catch (e) { /* ignore */ }
+}
+
+function setComposeSending(on) {
+  composeSending = on;
+  const btn = $("#cmpSend");
+  btn.disabled = on;
+  $("#cmpCancel").disabled = on;
+  btn.querySelector("i").className = on ? "fa-solid fa-spinner spin" : "fa-solid fa-paper-plane";
+  $("#cmpSendLabel").textContent = on ? t("cmpSending") : t("cmpSend");
+}
+
+async function actionSendEmail() {
+  if (composeSending) return;
+  const to = $("#cmpTo").value.trim();
+  const subject = $("#cmpSubject").value.trim();
+  const body = $("#cmpBody").value.trim();
+
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(to)) { toast(t("t_noTo"), "error"); return; }
+  if (!subject) { toast(t("t_noSubject"), "error"); return; }
+  if (!body) { toast(t("t_noBody"), "error"); return; }
+
+  setComposeSending(true);
+  let res;
+  try {
+    res = await sendEmail(to, subject, body);
+  } finally {
+    setComposeSending(false);
+  }
+
+  if (res.ok) {
+    closeCompose();
+    $("#cmpTo").value = "";
+    $("#cmpSubject").value = "";
+    $("#cmpBody").value = "";
+    toast(t("t_sent"));
+  } else {
+    const detail = res.error ? ": " + res.error.slice(0, 80) : "";
+    toast(t("t_sendFail") + detail, "error");
+  }
 }
 
 /* ---------------------------------------------------------
@@ -1026,7 +1264,8 @@ async function init() {
   const savedExpires = get("expiresAt", null);
   if (typeof savedUser === "string" && savedUser && typeof savedDomain === "string" && savedDomain) {
     state.username = savedUser;
-    state.domain = savedDomain;
+    // Old/unsupported domains (e.g. sharklasers.com) fall back to the default short domain
+    state.domain = DOMAINS.some((d) => d.name === savedDomain) ? savedDomain : DOMAINS[0].name;
     if (typeof savedExpires === "number" && isFinite(savedExpires)) {
       state.expiresAt = savedExpires;
       state.totalMs = Math.max(DEFAULT_LIFETIME_SEC * 1000, savedExpires - now());
@@ -1043,6 +1282,7 @@ async function init() {
   persistEmail(); // save the initial identity so reopening keeps the same address
 
   applyTheme();
+  injectCompose();
   bindEvents();
   applyI18n();
   renderEmail();
