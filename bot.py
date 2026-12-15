@@ -19,11 +19,18 @@ DB_PATH = "tempmail_multi.db"
 GM_API = "https://api.guerrillamail.com/ajax.php"
 
 VALID_DOMAINS = {
+    "cs.email",
+    "grr.la",
+    "spam4.me",
+    "pokemail.net",
+    "dismail.top",
     "guerrillamailblock.com",
     "sharklasers.com",
-    "pokemail.net",
-    "spam4.me",
     "guerrillamail.com",
+    "guerrillamail.net",
+    "guerrillamail.org",
+    "guerrillamail.biz",
+    "guerrillamail.de",
 }
 
 HEADERS = {
@@ -151,10 +158,13 @@ def clean_html(raw: str) -> str:
 
 
 async def create_or_resolve_mailbox(session, username: str, domain: str):
-    domain = domain if domain in VALID_DOMAINS else "guerrillamailblock.com"
+    domain = domain if domain in VALID_DOMAINS else "cs.email"
     username = re.sub(r"[^a-z0-9._]", "", (username or "").lower())[:20]
 
-    data = await gm_call(session, {"f": "get_email_address", "site": domain})
+    # সঠিক ডোমেইনের জন্য সেশন তৈরি
+    data = await gm_call(
+        session, {"f": "get_email_address", "site": domain}
+    )
     sid = data.get("sid_token")
     if not sid:
         raise RuntimeError("GuerrillaMail session পাওয়া যায়নি")
@@ -172,6 +182,9 @@ async def create_or_resolve_mailbox(session, username: str, domain: str):
         email_addr = res.get("email_addr") or data.get("email_addr")
     else:
         email_addr = data.get("email_addr")
+
+    if not email_addr or "@" not in email_addr:
+        raise RuntimeError("ইমেইল ঠিকানা তৈরি ব্যর্থ")
 
     email_addr = email_addr.lower()
     local, real_dom = email_addr.split("@", 1)
@@ -213,7 +226,7 @@ async def api_health(request):
 
 
 async def api_new_email(request):
-    domain = request.query.get("domain", "guerrillamailblock.com")
+    domain = request.query.get("domain", "cs.email")
     username = request.query.get("username", "") or f"user{int(time.time()) % 100000}"
 
     async with aiohttp.ClientSession() as session:
@@ -325,10 +338,15 @@ async def api_delete_all(request):
 async def api_change_domain(request):
     body = await request.json()
     old_email = (body.get("email") or "").lower()
-    new_domain = body.get("domain") or "guerrillamailblock.com"
+    new_domain = body.get("domain") or "cs.email"
+    if new_domain not in VALID_DOMAINS:
+        return web.json_response({"error": "Unsupported domain"}, status=400)
+
     username = old_email.split("@")[0] if "@" in old_email else "user123"
 
     async with aiohttp.ClientSession() as session:
+        # পুরনো ডাটাবেজ এন্ট্রি মুছে নতুন ডোমেইনে সেশন তৈরি
+        await asyncio.to_thread(_db_delete, old_email)
         email, _, _ = await create_or_resolve_mailbox(session, username, new_domain)
 
     return web.json_response({"email": email})
@@ -345,7 +363,9 @@ async def api_extend(request):
 async def api_username(request):
     body = await request.json()
     username = body.get("username") or "user123"
-    domain = body.get("domain") or "guerrillamailblock.com"
+    domain = body.get("domain") or "cs.email"
+    if domain not in VALID_DOMAINS:
+        domain = "cs.email"
 
     async with aiohttp.ClientSession() as session:
         email, _, _ = await create_or_resolve_mailbox(session, username, domain)
@@ -368,6 +388,55 @@ async def api_delete_account(request):
 
 
 # ============================================================
+#  মেইল পাঠানোর API (Compose / Send)
+# ============================================================
+async def api_send_email(request):
+    body = await request.json()
+    email = (body.get("email") or "").lower().strip()
+    to_addr = (body.get("to") or "").strip()
+    subject = (body.get("subject") or "").strip()
+    message_body = (body.get("body") or "").strip()
+
+    if not email or "@" not in email:
+        return web.json_response({"ok": False, "error": "Invalid sender email"}, status=400)
+    if not to_addr or "@" not in to_addr:
+        return web.json_response({"ok": False, "error": "Invalid recipient email"}, status=400)
+    if not subject or not message_body:
+        return web.json_response({"ok": False, "error": "Subject and body are required"}, status=400)
+
+    async with aiohttp.ClientSession() as session:
+        try:
+            sid = await get_sid_for_email(session, email)
+            domain = email.split("@")[1]
+
+            params = {
+                "f": "send_email",
+                "from": email,
+                "to": to_addr,
+                "subject": subject,
+                "body": message_body,
+                "attach": "",
+                "domain": domain,
+                "sid_token": sid,
+            }
+            result = await gm_call(session, params)
+        except Exception as e:
+            return web.json_response({"ok": False, "error": str(e)}, status=500)
+
+    # GuerrillaMail সফল হলে mail_id বা status রিটার্ন করে
+    success = False
+    if isinstance(result, dict):
+        if result.get("mail_id") or result.get("status") in ("sent", "success", True):
+            success = True
+        elif result.get("error"):
+            return web.json_response({"ok": False, "error": str(result.get("error"))}, status=400)
+
+    if success:
+        return web.json_response({"ok": True, "message": "Email sent"})
+    return web.json_response({"ok": False, "error": "Failed to send email"}, status=500)
+
+
+# ============================================================
 #  Telegram Bot
 # ============================================================
 def webapp_keyboard():
@@ -382,7 +451,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text = (
         "👋 <b>স্বাগতম Temp Mail Bot-এ!</b>\n\n"
         "নিচের বাটনে চেপে <b>Mini App</b> খুলুন—সেখানে ডোমেইন বাছাই, কপি, QR, "
-        "OTP অটো-ডিটেকশন ও দুই ভাষার (বাংলা/English) সুবিধা পাবেন।"
+        "OTP অটো-ডিটেকশন, মেইল পাঠানো (Compose) ও দুই ভাষার (বাংলা/English) সুবিধা পাবেন।"
     )
     await context.bot.send_message(
         update.effective_chat.id, text, parse_mode="HTML", reply_markup=webapp_keyboard()
@@ -448,6 +517,7 @@ def build_web_app(ptb_app: Application) -> web.Application:
     app_web.router.add_post("/api/domain", api_change_domain)
     app_web.router.add_post("/api/extend", api_extend)
     app_web.router.add_post("/api/username", api_username)
+    app_web.router.add_post("/api/send", api_send_email)  # নতুন রুট
     app_web.router.add_delete("/api/account", api_delete_account)
     app_web.router.add_post("/webhook", telegram_webhook)
     return app_web
